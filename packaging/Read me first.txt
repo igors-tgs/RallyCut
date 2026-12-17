@@ -1,0 +1,30 @@
+RallyCut - read me first
+
+You need
+  - A Mac with Apple silicon (M1 or later). It does not run on Intel Macs.
+  - macOS 14 (Sonoma) or later.
+
+Install
+  1. Drag RallyCut onto the Applications folder in this window.
+  2. Eject the RallyCut disk.
+
+Open it the first time
+RallyCut is not registered with Apple, so macOS blocks it the first time.
+You only need to do this when you install from a disk like this one, not for
+updates from inside the app:
+
+  1. Open RallyCut from the Applications folder. macOS says that it
+     was not opened. Click Done. Do not click Move to Trash.
+  2. Open System Settings and click Privacy & Security.
+  3. Scroll down to Security. Next to the message about RallyCut, click
+     Open Anyway. The button is there for about an hour after step 1.
+  4. Click Open Anyway again if asked, and enter your Mac password.
+
+On macOS 14 you can instead Control-click RallyCut, choose Open, and then
+click Open again.
+
+Only do this if you got this file from someone you trust.
+
+Your videos stay on your Mac. RallyCut does not upload them.
+It goes online only to check GitHub for a new version. You can turn that off
+in the RallyCut menu.

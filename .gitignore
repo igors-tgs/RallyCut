@@ -1,0 +1,18 @@
+# Allow-list: everything is ignored unless named here, so match footage,
+# labels and research files can never be published by accident.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/Package.swift
+!/Package.resolved
+!/build.sh
+!/make_dmg.sh
+!/release.sh
+!/Sources/
+!/packaging/
+!/models/
+/models/*
+!/models/*.mlpackage/
+!/models/RAVEL-LICENSE
+.DS_Store
