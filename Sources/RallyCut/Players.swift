@@ -96,7 +96,7 @@ struct PlayerTouch: Codable, Identifiable, Hashable {
 enum PlayerScanner {
     enum ScanError: LocalizedError {
         case noModel
-        var errorDescription: String? { "The player model is missing from the app. Build it again with ./build.sh." }
+        var errorDescription: String? { "A part of RallyCut that finds the players is missing. Download RallyCut again to fix this." }
     }
 
     /// The ball at time t, as fractions of the frame, from the nearest frame where it was seen.
@@ -445,31 +445,102 @@ extension Store {
 
 // MARK: Window
 
+/// Which pictures the grid shows.
+enum ReelShow: Hashable { case all, likely, tagged }
+
+/// What the jersey number read at a touch says about the player being tagged.
+enum NumberRead: Equatable {
+    case clear(String)                  // the typed number, read clearly
+    case partial(String, saw: String)   // maybe the typed number: only one of its digits, or a weak read
+    case other(String, sure: Bool)      // another player's number
+    case raw(String)                    // no number typed: just what was read
+    case unread                         // a number is typed, but none could be read here
+}
+
+extension PlayerTouch {
+    /// The number badge for this touch. `name` is the typed player; `numeric` says it is a jersey number.
+    func read(for name: String, numeric: Bool) -> NumberRead? {
+        guard let number else { return nil }
+        guard numeric else { return .raw(number) }
+        if strongly(name) { return .clear(name) }
+        // The same split as evidence(for:): a single digit of a two-digit number counts for it.
+        let part = { (s: String) in name.count == 2 && s.count == 1 && name.contains(s) }
+        let others = (votes ?? [:]).filter { $0.key != name && !part($0.key) }
+        let top = others.max { $0.value < $1.value }?.key
+        if clearlyNot(name) { return .other(top ?? number, sure: true) }
+        let e = evidence(for: name)
+        if e.mine > 0, e.mine >= e.other {
+            let digit = (votes ?? [:]).filter { part($0.key) }.max { $0.value < $1.value }?.key
+            return .partial(name, saw: votes?[name] != nil ? name : digit ?? number)
+        }
+        return .other(top ?? number, sure: false)
+    }
+}
+
+/// The small label in the corner of a picture. Also used in the key under the grid.
+struct NumberBadge: View {
+    let read: NumberRead
+    var note = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(title).font(.caption.bold())
+            if note, let sub { Text(sub).font(.system(size: 9, weight: .medium)) }
+        }
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background(fill, in: RoundedRectangle(cornerRadius: 7))
+        .foregroundStyle(text)
+    }
+    private var title: String {
+        switch read {
+        case .clear(let n), .raw(let n): return "#" + n
+        case .partial(let n, _): return "#" + n + "?"
+        case .other(let n, let sure): return "#" + n + (sure ? "" : "?")
+        case .unread: return "no number read"
+        }
+    }
+    private var sub: String? {
+        guard case .partial(let n, let saw) = read else { return nil }
+        return saw == n ? "not a clear read" : "only \"\(saw)\" read"
+    }
+    private var fill: Color {
+        switch read {
+        case .clear: return Color(red: 0.1, green: 0.55, blue: 0.25)
+        case .partial: return Color(red: 1, green: 0.86, blue: 0.2)
+        case .unread: return .black.opacity(0.4)
+        default: return .black.opacity(0.65)
+        }
+    }
+    private var text: Color { if case .partial = read { return .black }; return .white }
+}
+
 struct PlayersView: View {
     @EnvironmentObject var state: AppState
     @State private var action: ActionFilter = .attack
-    @State private var onlyMine = false
-    @State private var hideOthers = true
+    @State private var show: ReelShow = .likely
+    @State private var askName = false
+    @FocusState private var nameFocus: Bool
     static let windowTitle = "Player Reel"
 
     private var name: String { state.playerName.trimmingCharacters(in: .whitespaces) }
     private var numeric: Bool { !name.isEmpty && name.allSatisfy(\.isNumber) }
-    /// With a jersey number typed: touches read clearly as another number are hidden, and the rest
-    /// are in order of how likely they are this player (her number read, then nothing read, then
-    /// a weak read of another number).
-    private var shown: [PlayerTouch] {
-        var list = state.players.filter { $0.hidden != true && action.matches($0.action) && (!onlyMine || $0.player == name) }
+    /// The name as it appears in labels.
+    private var who: String { name.count > 14 ? name.prefix(13) + "..." : name }
+    /// "Could be 13" needs a jersey number; without a name there is nothing to narrow down to.
+    private var mode: ReelShow { name.isEmpty || (show == .likely && !numeric) ? .all : show }
+    private var pool: [PlayerTouch] { state.players.filter { $0.hidden != true && action.matches($0.action) } }
+    /// With a jersey number typed, "Could be" leaves out the touches read clearly as another number,
+    /// and every view is in order of how likely a touch is this player (her number read, then
+    /// nothing read, then a weak read of another number).
+    private func list(_ mode: ReelShow) -> [PlayerTouch] {
+        var list = pool.filter { mode != .tagged || $0.player == name }
         guard numeric else { return list }
-        if hideOthers { list = list.filter { $0.player == name || !$0.clearlyNot(name) } }
+        if mode == .likely { list = list.filter { $0.player == name || ($0.player == nil && !$0.clearlyNot(name)) } }
         func rank(_ t: PlayerTouch) -> Float {
             let e = t.evidence(for: name)
             return e.mine > 0 || e.other > 0 ? e.mine - e.other : -0.01
         }
         return list.sorted { (rank($0), $1.t) > (rank($1), $0.t) }
-    }
-    private var hiddenCount: Int {
-        guard numeric else { return 0 }
-        return state.players.filter { $0.hidden != true && action.matches($0.action) && $0.player != name && $0.clearlyNot(name) }.count
     }
     private var mine: [PlayerTouch] { state.players.filter { !name.isEmpty && $0.player == name && action.matches($0.action) } }
     /// Touches not yet given to this player whose jersey number was read clearly as the typed number.
@@ -477,60 +548,209 @@ struct PlayersView: View {
         guard numeric else { return [] }
         return state.players.filter { $0.hidden != true && $0.player == nil && action.matches($0.action) && $0.strongly(name) }
     }
+    /// Near-court touches a scan looks at.
+    private var scanCount: Int {
+        state.kept.reduce(0) { $0 + ($1.touches ?? []).filter { $0.near == true && $0.action != "floor" }.count }
+    }
+    private var waiting: String? { state.busy.map { "Wait for \"\($0)\" to finish." } }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
+            if state.videoURL != nil, !state.players.isEmpty { header; Divider() }
             CameraNotice()
             if state.videoURL == nil {
                 Text("Open a video in the main window first.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if state.players.isEmpty {
-                VStack(spacing: 10) {
-                    Text("Find the player at every touch on the near court.").font(.title3)
-                    Text("This looks at a few frames around each touch and takes a few minutes per match. Only the court closer to the camera is covered: players on the far court are too small and too often hidden to pick out reliably.")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
-                    Button("Find Players") { state.findPlayers() }.controlSize(.large).buttonStyle(.borderedProminent).disabled(state.busy != nil)
-                    if state.busy != nil { ProgressView(value: state.progress).frame(width: 260); Text(state.busy ?? "").foregroundStyle(.secondary) }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                intro
             } else {
+                let shown = list(mode)
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 8)], spacing: 8) {
-                        ForEach(shown) { touch in PlayerTile(touch: touch, name: name) }
-                    }.padding(10)
+                    VStack(spacing: 8) {
+                        if !readAsName.isEmpty { suggestion }
+                        if shown.isEmpty {
+                            Text(mode == .tagged ? "Nothing is tagged as \(who) yet. Switch to \"All \(action.noun)\" and click the pictures of \(who)."
+                                 : "No \(action.noun) to show. Pick another action above.")
+                                .foregroundStyle(.secondary).padding(.top, 40)
+                        }
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 6)], spacing: 6) {
+                            ForEach(shown) { touch in
+                                PlayerTile(touch: touch, name: name, numeric: numeric, showAction: action == .any) { askName = true; nameFocus = true }
+                            }
+                        }
+                    }.padding(8)
+                }
+                Divider()
+                key
+            }
+            if let u = state.lastExport, state.videoURL != nil {
+                Divider()
+                HStack {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text("Exported \(u.lastPathComponent)").lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u]) }.controlSize(.small)
+                    Button { state.lastExport = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(.secondary)
+                        .help("Hide").accessibilityLabel("Hide")
+                }.padding(.horizontal, 12).padding(.vertical, 6)
+            }
+            // Progress, time left and Cancel for the running job (AppState.busy, progress, eta, cancelJob).
+            if state.busy != nil { Divider(); JobBar() }
+        }
+        .onChange(of: state.playerName) { _, _ in askName = false }
+    }
+
+    // MARK: Before the first scan
+
+    private var intro: some View {
+        let scanning = state.busy == "Finding players"
+        let minutes = max(1, Int((Double(scanCount) * PlayersView.secondsPerTouch / 60).rounded()))
+        return VStack(spacing: 12) {
+            Text(scanning ? "Finding the players..." : "Find the player at every touch on the near court.").font(.title3)
+            Text("RallyCut looks at a few frames around each of the \(scanCount) near-court touches in this video and boxes the player who touched the ball. Then you tag one player's pictures and export them as a reel. Only the court closer to the camera is covered: players on the far court are too small and too often hidden.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 520).fixedSize(horizontal: false, vertical: true)
+            if scanning {
+                ProgressView(value: state.progress).frame(width: 360)
+                Text("\(Int(state.progress * 100))% done - \(state.eta.isEmpty ? "working out the time left..." : state.eta)").monospacedDigit()
+                Text("You can keep using the main window meanwhile.").font(.callout).foregroundStyle(.secondary)
+                Button("Cancel") { state.cancelJob() }
+            } else {
+                Button("Find Players") { state.findPlayers() }.controlSize(.large).buttonStyle(.borderedProminent)
+                    .disabled(state.busy != nil || state.rallies.isEmpty)
+                if let why = state.rallies.isEmpty && state.busy == nil ? "Find the rallies in the main window first." : waiting {
+                    Text(why).font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("Takes roughly \(minutes) \(minutes == 1 ? "minute" : "minutes") for this video. Progress and the time left are shown here, and you can cancel.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             }
+        }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    /// Rough scan time per near-court touch (2 to 3 s measured on an M-series laptop), for the estimate shown before the scan starts.
+    static let secondsPerTouch = 2.5
+
+    // MARK: Header
+
+    private func step(_ n: Int, _ title: String) -> some View {
+        HStack(spacing: 6) {
+            Text("\(n)").font(.caption.bold()).foregroundStyle(.white).frame(width: 18, height: 18).background(Circle().fill(Color.accentColor))
+            Text(title).font(.headline).lineLimit(1).fixedSize()
         }
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Text("Player").font(.headline)
-            TextField("name or number", text: $state.playerName).textFieldStyle(.roundedBorder).frame(width: 130)
-                .help("Type the player's name or jersey number, then click every picture that shows this player")
-            Picker("", selection: $action) { ForEach(ActionFilter.allCases) { Text($0.rawValue).tag($0) } }.labelsHidden().fixedSize()
-            Toggle("Only this player", isOn: $onlyMine).toggleStyle(.checkbox)
-            if numeric, hiddenCount > 0 || !hideOthers {
-                Toggle("Hide other numbers", isOn: $hideOthers).toggleStyle(.checkbox)
-                    .help("\(hiddenCount) touches where another jersey number was read clearly are left out")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 22) {
+                VStack(alignment: .leading, spacing: 5) {
+                    step(1, "Who are you tagging?")
+                    TextField("name or jersey number", text: $state.playerName).textFieldStyle(.roundedBorder).frame(width: 178)
+                        .focused($nameFocus)
+                        .help("This is the tag put on every picture you click. It does not search.")
+                    if askName, name.isEmpty { Text("Type a name or number first.").font(.caption).foregroundStyle(.red) }
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    step(2, "Click every picture of \(name.isEmpty ? "them" : who)")
+                    Text(name.isEmpty ? "A click tags the picture with the name." : "A click tags it \"\(who)\". Click again to untag.")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1).fixedSize().padding(.top, 3)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    step(3, "Export the tagged clips")
+                    HStack(spacing: 8) {
+                        Button(mine.isEmpty ? "Export Clips..." : "Export \(mine.count) \(mine.count == 1 ? "Clip" : "Clips") of \(who)...") {
+                            state.exportPlayerReel(mine, action: action)
+                        }
+                        .fixedSize().disabled(mine.isEmpty || state.busy != nil)
+                        .help("Joins the tagged \(action.noun) into one video. You choose Fast (same quality) or MP4 (plays everywhere, slower) when saving.")
+                        if let why = mine.isEmpty ? "Tag at least one picture to export." : waiting {
+                            Text(why).font(.callout).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
             }
-            if !readAsName.isEmpty {
-                Button("Add \(readAsName.count) read as \(name)") { state.assign(readAsName.map(\.id), to: name) }
-                    .help("Touches where the app read this jersey number. Check them afterwards: hair often hides a digit.")
+            HStack(spacing: 8) {
+                Text("Action:").fixedSize()
+                Picker("", selection: $action) { ForEach(ActionFilter.allCases) { Text($0.rawValue).tag($0) } }.labelsHidden().fixedSize()
+                    .help("The kind of touch shown and exported")
+                if !name.isEmpty {
+                    Text("Show:").fixedSize().padding(.leading, 8)
+                    Picker("", selection: Binding(get: { mode }, set: { show = $0 })) {
+                        Text("All \(action.noun) (\(pool.count))").tag(ReelShow.all)
+                        if numeric { Text("Could be \(who) (\(list(.likely).count))").tag(ReelShow.likely) }
+                        Text("Tagged \(who) (\(mine.count))").tag(ReelShow.tagged)
+                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                }
+                Spacer(minLength: 8)
+                Button("Scan Again") { state.findPlayers() }.disabled(state.busy != nil)
+                    .help("Look for the players again, for example after fixing touches in the main window. Your tags are kept where the touch is still there. Takes a few minutes.")
             }
-            Spacer()
-            Text("\(mine.count) of \(shown.count) \(action.noun)").foregroundStyle(.secondary).monospacedDigit()
-            Menu("Export Reel") {
-                Button("As One Video...") { state.exportPlayerReel(mine, action: action) }
-                Button("As MP4...") { state.exportPlayerReel(mine, action: action, reencode: true) }
-            }.fixedSize().disabled(mine.isEmpty || state.busy != nil)
-            if !state.ignoredLooks.isEmpty {
-                Button("Forget Ignored People") { state.forgetIgnored() }.help("Bring back the people marked as never to pick. Run Find Again afterwards.")
+            HStack(spacing: 6) {
+                Text(summary).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 8)
+                if !state.ignoredLooks.isEmpty {
+                    Text("\(state.ignoredLooks.count) ignored \(state.ignoredLooks.count == 1 ? "person" : "people")").font(.callout).foregroundStyle(.secondary).fixedSize()
+                    Button("Bring Back") { state.forgetIgnored() }.controlSize(.small)
+                        .help("Bring back the people marked as never to box. Use Scan Again afterwards.")
+                }
             }
-            Button("Find Again") { state.findPlayers() }.disabled(state.busy != nil || state.videoURL == nil)
-                .help("Look for the players again, for example after fixing touches. Players already picked are kept where the touch is still there.")
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    /// One line that says what the grid holds.
+    private var summary: String {
+        let noun = action.noun, all = pool.count
+        if name.isEmpty { return "\(all) \(noun) found on the near court. Type a name above, then click the pictures." }
+        let tagged = "\(mine.count) tagged as \(who)"
+        switch mode {
+        case .tagged: return "\(tagged) - only those are shown"
+        case .likely:
+            let n = list(.likely).count
+            return "\(tagged) - \(n) \(noun) shown, most likely \(who) first - \(all - n) hidden (another number read clearly, or tagged as someone else)"
+        case .all: return "\(tagged) - all \(all) \(noun) shown" + (numeric ? ", most likely \(who) first" : ", in match order")
+        }
+    }
+
+    /// Offered when the app read the typed number clearly on pictures that are not tagged yet.
+    private var suggestion: some View {
+        HStack(spacing: 10) {
+            NumberBadge(read: .clear(name))
+            Text("The app read #\(name) clearly on \(readAsName.count) untagged \(readAsName.count == 1 ? "picture" : "pictures"). Check \(readAsName.count == 1 ? "it" : "them") afterwards: a clear read is right about four times in five.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(readAsName.count == 1 ? "Tag It as \(name)" : "Tag All \(readAsName.count) as \(name)") { state.assign(readAsName.map(\.id), to: name) }.fixedSize()
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    /// What the markings on the pictures mean. Plain text, so it shows without hovering.
+    private var key: some View {
+        let digits = name.count == 2 ? "maybe \(name): a weak read, or only \"\(name.prefix(1))\" or \"\(name.suffix(1))\" read (a digit may be hidden)" : "maybe \(name): a weak read"
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 2).stroke(Color(red: 1, green: 0.8, blue: 0), lineWidth: 2).frame(width: 12, height: 15)
+                Text("Yellow box: the app's guess at who touched the ball. Wrong person? Use the picture's")
+                Image(systemName: "ellipsis.circle.fill")
+                Text("menu (or right-click).")
+                Image(systemName: "play.circle.fill").padding(.leading, 6)
+                Text("plays the moment.")
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 6) {
+                Text("Jersey number read:")
+                if numeric {
+                    NumberBadge(read: .clear(name)); Text("clearly \(name)").padding(.trailing, 6)
+                    NumberBadge(read: .partial(name, saw: ""), note: false); Text(digits).padding(.trailing, 6)
+                    NumberBadge(read: .other(name == "15" ? "7" : "15", sure: true)); Text("another player").padding(.trailing, 6)
+                    NumberBadge(read: .unread); Text("could be anyone")
+                } else {
+                    NumberBadge(read: .raw("15")); Text("the number the app read on the boxed player (a hint: hair often hides a digit). No badge: not readable.")
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        .padding(.horizontal, 12).padding(.vertical, 6)
     }
 }
 
@@ -538,40 +758,73 @@ struct PlayerTile: View {
     @EnvironmentObject var state: AppState
     let touch: PlayerTouch
     let name: String
+    var numeric = false
+    var showAction = true
+    var needName: () -> Void = {}
+    @State private var hover = false
+
+    private var mine: Bool { !name.isEmpty && touch.player == name }
 
     var body: some View {
-        let mine = !name.isEmpty && touch.player == name
         VStack(spacing: 3) {
-            ZStack(alignment: .topTrailing) {
-                if let img = state.playerThumb(touch) {
-                    Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
-                } else {
-                    Rectangle().fill(.quaternary).aspectRatio(1, contentMode: .fit)
+            Button(action: tag) {
+                ZStack(alignment: .bottom) {
+                    if let img = state.playerThumb(touch) {
+                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
+                    } else {
+                        Rectangle().fill(.quaternary).aspectRatio(1, contentMode: .fit)
+                    }
+                    if let p = touch.player {
+                        Text("Tagged \(p)").font(.caption.bold()).lineLimit(1).padding(.vertical, 2).padding(.horizontal, 4).frame(maxWidth: .infinity)
+                            .background(mine ? Color.accentColor : Color(white: 0.35)).foregroundStyle(.white)
+                    }
                 }
-                if let n = touch.number { Text(n).font(.caption.bold()).padding(.horizontal, 5).padding(.vertical, 1).background(.black.opacity(0.6)).foregroundStyle(.white).clipShape(Capsule()).padding(4) }
+                .overlay(alignment: .topLeading) {
+                    Image(systemName: mine ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 21, weight: .semibold)).symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, mine ? Color.accentColor : .clear)
+                        .background(Circle().fill(.black.opacity(mine ? 0 : 0.3)).padding(2))
+                        .shadow(color: .black.opacity(0.5), radius: 1.5).padding(4)
+                }
+                .overlay(alignment: .topTrailing) {
+                    if let r = touch.read(for: name, numeric: numeric) ?? (numeric ? .unread : nil) { NumberBadge(read: r).padding(4) }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(mine ? Color.accentColor : hover ? Color.primary.opacity(0.4) : .clear, lineWidth: mine ? 3 : 1.5))
+                .contentShape(Rectangle())
             }
-            .clipShape(RoundedRectangle(cornerRadius: 5))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(mine ? Color.accentColor : .clear, lineWidth: 3))
+            .buttonStyle(.plain)
+            .help(name.isEmpty ? "Type a name or number first, then click to tag this picture" : mine ? "Click to remove the tag \"\(name)\"" : "Click to tag this picture as \(name)")
+            .accessibilityLabel("\(AppState.touchLabel(touch.action)) at \(clock(touch.t))" + (touch.player.map { ", tagged \($0)" } ?? ""))
             HStack(spacing: 4) {
-                Text(touch.action).font(.caption)
-                Text(clock(touch.t)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                Spacer()
-                if let p = touch.player { Text(p).font(.caption.bold()).foregroundStyle(mine ? Color.accentColor : .secondary).lineLimit(1) }
+                Button { state.showMoment(touch.t) } label: {
+                    HStack(spacing: 3) { Image(systemName: "play.circle.fill"); Text(clock(touch.t)).monospacedDigit() }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Show this moment in the main window")
+                if showAction { Text(AppState.touchLabel(touch.action)).foregroundStyle(.secondary).lineLimit(1) }
+                Spacer(minLength: 0)
+                Menu { actions } label: { Image(systemName: "ellipsis.circle.fill") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("More: wrong person boxed, never box this person, remove the tag").accessibilityLabel("More")
             }
+            .font(.caption).padding(.horizontal, 2)
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard !name.isEmpty else { state.errorMessage = "Type the player's name or number first."; return }
-            state.assign([touch.id], to: mine ? nil : name)
-        }
-        .contextMenu {
-            Button("Show in Video") { state.showMoment(touch.t) }
-            if touch.candidates.count > 1 { Button("Wrong Person: Show the Next Closest") { state.nextCandidate(touch.id) } }
-            if touch.player != nil { Button("Clear Player") { state.assign([touch.id], to: nil) } }
-            Divider()
-            Button("Never Pick This Person (Referee, Coach, Other Team)") { state.neverPick(touch.id) }
-        }
-        .help("Click if this is the player. Right-click for more.")
+        .padding(4)
+        .background(mine ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .onHover { hover = $0 }
+        .contextMenu { actions }
+    }
+
+    private func tag() {
+        guard !name.isEmpty else { needName(); return }
+        state.assign([touch.id], to: mine ? nil : name)
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button("Show in Video") { state.showMoment(touch.t) }
+        if touch.candidates.count > 1 { Button("Wrong Person Boxed: Show the Next Closest") { state.nextCandidate(touch.id) } }
+        if let p = touch.player { Button("Remove the Tag \"\(p)\"") { state.assign([touch.id], to: nil) } }
+        Divider()
+        Button("Never Box This Person (Referee, Coach, Other Team)") { state.neverPick(touch.id) }
     }
 }
 

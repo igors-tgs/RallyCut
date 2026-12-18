@@ -28,7 +28,7 @@ struct CameraCheck: Codable, Equatable {
         if moves { parts.append("the camera moves during play") }
         guard !parts.isEmpty else { return nil }
         let what = parts.joined(separator: " and ")
-        return "In this video \(what). Expect more guessing than usual: players hide each other and the ball, so missed blocks, wrong courts and wrong player picks are more common. Check the results before you trust them."
+        return "In this video \(what). Expect more mistakes than usual: missed blocks, wrong courts and wrong player picks. Check the results before you trust them."
     }
 }
 
@@ -128,9 +128,11 @@ struct CameraNotice: View {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
                 Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                Button("Recording Tips") { openWindow(id: "tips") }
-                Button("Hide") { state.cameraNoticeClosed = true }.help("Hide until the next video is opened")
-                Button("Don't Show Again") { never = true }.help("Never show this notice. Bring it back with Help > Show Camera Notices.")
+                Button("Why?") { openWindow(id: "tips") }.help("Open Recording Tips: where to put the camera")
+                Menu("Hide") {
+                    Button("For This Video") { state.cameraNoticeClosed = true }
+                    Button("For Every Video") { never = true }
+                }.fixedSize().help("Hide this notice. Help > Show Camera Notices brings it back.")
             }
             .controlSize(.small)
             .padding(.horizontal, 12).padding(.vertical, 8)
