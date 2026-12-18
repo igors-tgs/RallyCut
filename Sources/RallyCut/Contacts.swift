@@ -17,8 +17,13 @@ struct SideCalibration: Codable {
 
 /// Finds ball contacts as sudden changes in the ball's velocity, then names them from
 /// ball physics and the structure of a rally. The names are estimates, not referee-grade.
+///
+/// Everything here counts in frames of a 30 per second video: the speeds are per frame and the
+/// windows are so many frames wide. Video at another rate is brought to that rate first
+/// (`Signals.atStandardRate`), so 60 frames per second is read the same way as 30.
 enum Contacts {
-    static let aspect = 9.0 / 16.0
+    /// How many rallies before and after one are used to calibrate ball size for it.
+    static let neighbors = 10
 
     struct Contact {
         var t: Double
@@ -42,6 +47,7 @@ enum Contacts {
         let t = s.times[lo..<hi].map(Double.init)
         var x = s.x[lo..<hi].map(Double.init)
         let yRaw = s.y[lo..<hi].map(Double.init)
+        let aspect = s.heightOverWidth
         var y = yRaw.map { $0 * aspect }
         if s.hasCamera && useCamera {
             // A single wild shift estimate would look like a touch; a pan is smooth, so take the
@@ -80,10 +86,12 @@ enum Contacts {
     // Research switches (environment), so each change can be measured on its own.
     static let useCamera = ProcessInfo.processInfo.environment["RALLYCUT_NO_CAMERA"] == nil
     static let useGravity = ProcessInfo.processInfo.environment["RALLYCUT_NO_GRAVITY"] == nil
+    static let useRate = ProcessInfo.processInfo.environment["RALLYCUT_NO_RATE"] == nil
     static let threshold = 0.006
 
     static func contacts(_ s: Signals, from t0: Double, to t1: Double) -> [Contact] {
         let W = 5, separation = 6   // frames
+        let aspect = s.heightOverWidth
         let (t, x, y, yRaw, ok) = track(s, t0, t1)
         let n = t.count
         guard n > 2 * W else { return [] }
@@ -184,6 +192,7 @@ enum Contacts {
         let lo = lowerBound(s.times, t0), hi = lowerBound(s.times, t1)
         let n = hi - lo
         guard n > 16 else { return nil }
+        let aspect = s.heightOverWidth
         var flight = [Bool](repeating: false, count: n)
         for k in 1...3 {
             for i in k..<n where s.conf[lo + i] > p.conf && s.conf[lo + i - k] > p.conf {
@@ -315,7 +324,8 @@ enum Contacts {
 
     /// Touches for a whole list of rallies. Ball size depends on zoom, and a camera can get
     /// zoomed during a match, so each rally is calibrated against its neighbors in time only.
-    static func allTouches(_ s: Signals, spans: [(start: Double, end: Double, calibrate: Bool)], window: Int = 10) -> [[Touch]] {
+    static func allTouches(_ s: Signals, spans: [(start: Double, end: Double, calibrate: Bool)], window: Int = neighbors) -> [[Touch]] {
+        let s = useRate ? s.atStandardRate() : s
         let lives = spans.map { live(s, start: $0.start, end: $0.end) }
         // First pass: courts from ball size and the rules of the game.
         var contacts = [[Contact]](repeating: [], count: spans.count)
@@ -512,6 +522,7 @@ enum Contacts {
 
     /// The live touches of one rally, named, without court sides (used for quick checks).
     static func touches(_ s: Signals, start: Double, end: Double) -> [Touch] {
+        let s = useRate ? s.atStandardRate() : s
         guard let (live, _, a1) = live(s, start: start, end: end) else { return [] }
         return name(live, airEnd: a1, side: nil, serveNear: nil, kind: nil)
     }
@@ -525,6 +536,7 @@ enum Contacts {
         // that is played sooner was hit hard, even if it rose in the picture.
         func lofted(_ k: Int) -> Bool { rising(live[k]) && (k + 1 >= live.count || live[k + 1].t - live[k].t >= 1.1) }
 
+        guard !live.isEmpty else { return [] }
         var out = [Touch(t: live[0].t, action: "serve", near: side?[0] ?? serveNear)]
         var touch = 0, prev = "serve"
         for k in 1..<max(1, live.count) {

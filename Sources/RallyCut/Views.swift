@@ -2,7 +2,21 @@ import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Asks before quitting in the middle of an export or a search, which would otherwise be lost without a word.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            // The snapshot runs used for testing quit on their own and must not wait for an answer.
+            if ProcessInfo.processInfo.environment["RALLYCUT_SNAPSHOT"] != nil { return .terminateNow }
+            guard AppState.current?.mayQuit() ?? true else { return .terminateCancel }
+            Exporter.removeUnfinished()
+            return .terminateNow
+        }
+    }
+}
+
 struct RallyCutApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var state = AppState()
 
     var body: some Scene {
@@ -28,7 +42,7 @@ struct RallyCutApp: App {
             CommandGroup(replacing: .help) { TipsButton(); CameraNoticeToggle() }
             CommandGroup(after: .appInfo) { UpdateCommands() }
             CommandGroup(replacing: .newItem) {
-                Button("Open Video...") { state.openPanel() }.keyboardShortcut("o")
+                OpenVideoButton(state: state)
             }
             CommandGroup(replacing: .importExport) {
                 Menu("Export") { ExportItems(state: state, shortcut: true) }
@@ -39,8 +53,10 @@ struct RallyCutApp: App {
                 Button("Play / Pause") { state.togglePlay() }.keyboardShortcut(.space, modifiers: []).disabled(!state.keysOn)
                 Toggle("Skip Dead Time", isOn: $state.ralliesOnly).disabled(state.videoURL == nil)
                 Divider()
-                Button("Next Rally") { state.step(1) }.keyboardShortcut(.rightArrow, modifiers: .command).disabled(state.rallies.isEmpty)
-                Button("Previous Rally") { state.step(-1) }.keyboardShortcut(.leftArrow, modifiers: .command).disabled(state.rallies.isEmpty)
+                // Like the single keys: only for the main window, and never while text is typed, where
+                // these two keys move the cursor.
+                Button("Next Rally") { state.step(1) }.keyboardShortcut(.rightArrow, modifiers: .command).disabled(state.rallies.isEmpty || !state.keysOn)
+                Button("Previous Rally") { state.step(-1) }.keyboardShortcut(.leftArrow, modifiers: .command).disabled(state.rallies.isEmpty || !state.keysOn)
             }
             CommandMenu("Rally") {
                 Button("Star / Unstar") { state.toggleStar() }.keyboardShortcut("s", modifiers: []).disabled(!state.keysOn)
@@ -53,13 +69,13 @@ struct RallyCutApp: App {
                     if let id = state.selection { state.toggleSetStart(id) }
                 }.disabled(state.selected?.keep != true)
                 Divider()
-                Menu("Pick Highlights Automatically") { PickItems(state: state) }.disabled(state.rallies.isEmpty || state.busy != nil)
+                Menu("Pick Highlights Automatically") { PickItems(state: state) }.disabled(state.rallies.isEmpty || state.busy != nil || state.opening)
                 Divider()
                 ReviewButton().environmentObject(state).keyboardShortcut("r")
                 PlayersButton().environmentObject(state).keyboardShortcut("p", modifiers: [.command, .shift])
                 Divider()
-                Button("Find Rallies Again...") { state.findRalliesAgain() }.disabled(state.videoURL == nil || state.busy != nil)
-                Button("Reset All Rallies...") { state.resetRallies() }.disabled(state.rallies.isEmpty || state.busy != nil)
+                Button("Find Rallies Again...") { state.findRalliesAgain() }.disabled(state.videoURL == nil || state.busy != nil || state.opening)
+                Button("Reset All Rallies...") { state.resetRallies() }.disabled(state.rallies.isEmpty || state.busy != nil || state.opening)
             }
         }
     }
@@ -82,7 +98,7 @@ struct ExportItems: View {
     var body: some View {
         let kept = state.kept.count, starred = state.rallies.filter(\.starred).count, clips = state.clipRallies
         Group {
-            if shortcut { all(kept).keyboardShortcut("e") } else { all(kept) }
+            if shortcut { all(kept).keyboardShortcut("e").disabled(kept == 0) } else { all(kept).disabled(kept == 0) }
             Button(starred == 0 ? "Starred Rallies as One Video (None Starred Yet)" : starred == 1 ? "The 1 Starred Rally as One Video..." : "The \(starred) Starred Rallies as One Video...") { state.export(.highlights) }
                 .disabled(starred == 0)
             if state.momentsActive {
@@ -90,8 +106,9 @@ struct ExportItems: View {
             }
             Divider()
             Button("Each of the \(clips.list.count) \(clips.starred ? "Starred" : "Kept") Rallies as Its Own File...") { state.export(.clips) }
+                .disabled(clips.list.isEmpty)
         }
-        .disabled(state.rallies.isEmpty || state.busy != nil)
+        .disabled(state.rallies.isEmpty || state.busy != nil || state.opening)
     }
     private func all(_ kept: Int) -> some View {
         Button(kept == 1 ? "The 1 Kept Rally as One Video..." : "All \(kept) Kept Rallies as One Video...") { state.export(.condensed) }
@@ -122,13 +139,23 @@ struct ContentView: View {
             if state.videoURL == nil { welcome } else { workspace }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
-            _ = providers.first?.loadObject(ofClass: URL.self) { url, _ in
-                guard let url, let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .movie) || type.conforms(to: .video) else { return }
-                Task { @MainActor in state.open(url) }
+            guard let first = providers.first(where: { $0.canLoadObject(ofClass: URL.self) }) else { return false }
+            _ = first.loadObject(ofClass: URL.self) { url, _ in
+                Task { @MainActor in
+                    // A drop that cannot be opened says so, and does not just vanish.
+                    guard let url, let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .movie) || type.conforms(to: .video) else {
+                        state.hint("RallyCut opens video files, such as .mp4 and .mov. \(url.map { "\"\($0.lastPathComponent)\" is not one." } ?? "This could not be read.")")
+                        return
+                    }
+                    state.open(url)
+                    if providers.count > 1 { state.playhead.show("Opened the first of the \(providers.count) files", for: 3) }
+                }
             }
             return true
         }
         .onAppear { DebugHooks.run(state) { openWindow(id: "review") } }
+        // With the window closed there is nothing left to stop the video with.
+        .onDisappear { state.player.pause() }
         .modifier(Notices(window: AppState.mainTitle))
     }
 
@@ -179,11 +206,11 @@ struct ContentView: View {
             ToolbarItemGroup {
                 Menu { PickItems(state: state) } label: { Label("Auto-Pick Highlights", systemImage: "sparkles").labelStyle(.titleAndIcon) }
                     .help("Stars the best rallies for you: long exchanges, digs, blocks, kills and aces")
-                    .disabled(state.rallies.isEmpty || state.busy != nil)
+                    .disabled(state.rallies.isEmpty || state.busy != nil || state.opening)
                 PlayersButton().help("Collect one player's touches into a video of her own")
                 Menu { ExportItems(state: state) } label: { Label("Export", systemImage: "square.and.arrow.up").labelStyle(.titleAndIcon) }
                     .help("Save the kept or the starred rallies as a video")
-                    .disabled(state.rallies.isEmpty || state.busy != nil)
+                    .disabled(state.rallies.isEmpty || state.busy != nil || state.opening)
             }
         }
     }
@@ -272,10 +299,18 @@ struct PlayerView: NSViewRepresentable {
 struct TimelineView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var playhead: Playhead
-    private let zoomSpan = 120.0
+    /// The close-up shows two minutes, or the whole video when that is shorter.
+    private var zoomSpan: Double { min(120, max(state.duration, 1)) }
+    /// Where the close-up starts. It follows the playhead, except during a drag on it: there it
+    /// holds still (`held`), or the picture would run away from the pointer.
+    private var zoomStart: Double { held ?? max(0, min(playhead.time - zoomSpan / 2, state.duration - zoomSpan)) }
+    @State private var held: Double?
+    /// True for as long as a drag lasts. Unlike `held` it also goes back when a drag is broken off
+    /// (the app was left with the button down), and `held` is let go with it.
+    @GestureState private var dragging = false
 
     var body: some View {
-        let lo = max(0, min(playhead.time - zoomSpan / 2, max(0, state.duration - zoomSpan)))
+        let lo = zoomStart
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 10) {
                 Text("Whole match")
@@ -320,7 +355,7 @@ struct TimelineView: View {
                     }
                 }
                 if showWindow {
-                    let z0 = max(0, min(playhead.time - zoomSpan / 2, max(0, state.duration - zoomSpan)))
+                    let z0 = zoomStart
                     ctx.stroke(Path(CGRect(x: px(z0), y: 0.5, width: px(z0 + zoomSpan) - px(z0), height: h - 1)), with: .color(.primary.opacity(0.85)), lineWidth: 1)
                 }
                 let x = px(playhead.time)
@@ -328,8 +363,11 @@ struct TimelineView: View {
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+                if !showWindow, held == nil { held = lo }
                 state.scrub(to: lo + Double(max(0, min(g.location.x, w)) / w) * (hi - lo))
-            })
+            }.updating($dragging) { _, on, _ in on = true }.onEnded { _ in held = nil })
+            .onChange(of: dragging) { _, on in if !on { held = nil } }
+            .onChange(of: state.videoURL) { _, _ in held = nil }
         }
     }
 }
@@ -362,7 +400,7 @@ struct Sidebar: View {
                 HStack {
                     Text("Find the rallies again to get serve sides and an estimated score.").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Find Rallies Again...") { state.findRalliesAgain() }.controlSize(.small).disabled(state.busy != nil)
+                    Button("Find Rallies Again...") { state.findRalliesAgain() }.controlSize(.small).disabled(state.busy != nil || state.opening)
                 }.padding(.horizontal, 12).padding(.vertical, 6)
             }
             Divider()
@@ -435,6 +473,8 @@ struct Sidebar: View {
                         Button("Clear") { state.action = .any; state.court = .either }.controlSize(.small)
                     }
                 }
+            } else if state.opening {
+                Text("Opening the video...").font(.headline)
             } else if state.busy != nil {
                 Text("Finding rallies...").font(.headline)
                 Text("This can take a few minutes. You can watch the video while you wait.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -631,11 +671,11 @@ struct TouchPanel: View {
         Group {
             if touch.action == "floor" {
                 // Where the ball came down: the end of the rally, not a touch (and not counted as one).
-                Button { state.seek(touch.t - 0.6); state.player.play() } label: {
+                Button { state.playTouch(touch, in: rally) } label: {
                     Label(AppState.touchLabel(touch.action), systemImage: "arrow.down.to.line").font(.callout.italic()).foregroundStyle(color)
                 }.buttonStyle(.plain).padding(.leading, 4).help("The ball came down here. This ends the rally and is not counted as a touch.")
             } else {
-                Button { state.seek(touch.t - 0.6); state.player.play() } label: { Text(AppState.touchLabel(touch.action)).foregroundStyle(color) }
+                Button { state.playTouch(touch, in: rally) } label: { Text(AppState.touchLabel(touch.action)).foregroundStyle(color) }
                     .controlSize(.small)
             }
         }
@@ -646,15 +686,15 @@ struct TouchPanel: View {
     /// Everything that can be done to one touch.
     @ViewBuilder private func edits(_ i: Int, _ touch: Touch) -> some View {
         ForEach(AppState.touchNames, id: \.self) { name in
-            Toggle(AppState.touchLabel(name), isOn: Binding(get: { name == touch.action }, set: { if $0 { state.renameTouch(i, to: name) } }))
+            Toggle(AppState.touchLabel(name), isOn: Binding(get: { name == touch.action }, set: { if $0 { state.renameTouch(i, to: name, was: touch, in: rally?.id) } }))
         }
         Divider()
-        Toggle("Near Court", isOn: Binding(get: { touch.near == true }, set: { if $0 { state.setTouchCourt(i, near: true) } }))
-        Toggle("Far Court", isOn: Binding(get: { touch.near == false }, set: { if $0 { state.setTouchCourt(i, near: false) } }))
+        Toggle("Near Court", isOn: Binding(get: { touch.near == true }, set: { if $0 { state.setTouchCourt(i, near: true, was: touch, in: rally?.id) } }))
+        Toggle("Far Court", isOn: Binding(get: { touch.near == false }, set: { if $0 { state.setTouchCourt(i, near: false, was: touch, in: rally?.id) } }))
         Divider()
         Button("Show the Exact Moment") { state.player.pause(); state.seek(touch.t) }
-        Button("Move to Where the Video Is Now") { state.moveTouchHere(i) }
-        Button("Delete") { state.deleteTouch(i) }
+        Button("Move to Where the Video Is Now") { state.moveTouchHere(i, was: touch, in: rally?.id) }
+        Button("Delete") { state.deleteTouch(i, was: touch, in: rally?.id) }
     }
 }
 
@@ -805,6 +845,12 @@ enum DebugHooks {
                     print("RESET", state.selected?.touches == before, state.selected?.touchesLocked ?? true)
                 }
             }
+            if env["RALLYCUT_TRIM_TEST"] != nil { state.player.pause(); state.nudge(end: 1); state.toggleKeep(); state.toggleKeep(); print("TRIM done") }
+            if env["RALLYCUT_MOVE_TEST"] != nil, let ts = state.selected?.touches, let i = ts.firstIndex(where: { $0.near == true && $0.action != "floor" }) {
+                // Move a near-court touch a fifth of a second: its player picture must follow, on disk too.
+                state.player.pause(); state.seek(ts[i].t + 0.2); state.moveTouchHere(i)
+                print("MOVE", ts[i].t, "->", state.selected?.touches?.map(\.t).min { abs($0 - ts[i].t - 0.2) < abs($1 - ts[i].t - 0.2) } ?? -1)
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 if env["RALLYCUT_PLAY_TEST"] != nil, let r = state.selected {
                     print(String(format: "PLAY rally starts %.1f, playhead %.1f, status %d", r.start, state.player.currentTime().seconds, state.player.currentItem?.status.rawValue ?? -1))
@@ -865,5 +911,15 @@ struct RecordingTips: View {
                 }
             }
         }.padding(20)
+    }
+}
+
+/// File > Open Video. The main window is brought back first if it was closed, so the video that is
+/// opened has somewhere to show.
+struct OpenVideoButton: View {
+    @ObservedObject var state: AppState
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button("Open Video...") { openWindow(id: "main"); state.openPanel() }.keyboardShortcut("o")
     }
 }

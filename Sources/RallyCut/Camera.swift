@@ -53,7 +53,7 @@ enum CameraChecker {
     /// Share of rallies in which the background drifted more than 5% of the picture (a pan, not a shake),
     /// from the picture shift the analysis already measured for every frame.
     static func moving(_ s: Signals, _ rallies: [Rally]) -> Double? {
-        guard s.cx.count == s.times.count, !s.cx.isEmpty else { return nil }
+        guard s.hasCamera else { return nil }
         var moved = 0, n = 0
         for r in rallies {
             var x: Float = 0, y: Float = 0, lo = SIMD2<Float>(0, 0), hi = SIMD2<Float>(0, 0), count = 0
@@ -113,7 +113,7 @@ extension Store {
     static func loadCamera(_ v: URL) -> CameraCheck? {
         (try? Data(contentsOf: cameraURL(v))).flatMap { try? JSONDecoder().decode(CameraCheck.self, from: $0) }
     }
-    static func save(_ c: CameraCheck, for v: URL) { try? JSONEncoder().encode(c).write(to: cameraURL(v), options: .atomic) }
+    static func save(_ c: CameraCheck, for v: URL) { write(try? JSONEncoder().encode(c), to: cameraURL(v)) }
 }
 
 /// A yellow strip shown when the camera spot makes the results less sure.

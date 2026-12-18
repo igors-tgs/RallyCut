@@ -18,12 +18,21 @@ UPDATES=""
   <key>SUPublicEDKey</key><string>$UPDATE_KEY</string>
   <key>SUEnableAutomaticChecks</key><true/>"
 cp .build/release/RallyCut "$APP/Contents/MacOS/RallyCut"
-[ -d models/VballNet.mlmodelc ] || xcrun coremlc compile models/VballNet.mlpackage models/
-cp -R models/VballNet.mlmodelc "$APP/Contents/Resources/"
-if [ ! -d models/PersonDet.mlmodelc ]; then
-  xcrun coremlc compile models/PersonDet.mlpackage models/
-fi
-cp -R models/PersonDet.mlmodelc "$APP/Contents/Resources/"
+# Compiles a model when there is no compiled copy yet, or when the package is newer than it.
+# The work is done in a folder of its own and moved into place when finished, so a compile that
+# was interrupted never passes for a finished one.
+model() {
+  if [ ! -d "models/$1.mlmodelc" ] || [ -n "$(find "models/$1.mlpackage" -newer "models/$1.mlmodelc" -print -quit)" ]; then
+    rm -rf "models/$1.mlmodelc" "models/.$1.compile"
+    mkdir "models/.$1.compile"
+    xcrun coremlc compile "models/$1.mlpackage" "models/.$1.compile" >/dev/null
+    mv "models/.$1.compile/$1.mlmodelc" "models/$1.mlmodelc"
+    rmdir "models/.$1.compile"
+  fi
+  cp -R "models/$1.mlmodelc" "$APP/Contents/Resources/"
+}
+model VballNet
+model PersonDet
 cp models/RAVEL-LICENSE "$APP/Contents/Resources/VballNet-LICENSE.txt"
 cp packaging/RF-DETR-LICENSE.txt "$APP/Contents/Resources/PersonDet-LICENSE.txt"
 # The Apache license asks for a note that the model files were changed.
@@ -34,6 +43,9 @@ See PersonDet-LICENSE.txt. Changed for RallyCut: converted to Core ML format
 with 16-bit weights.
 NOTICE
 cp packaging/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# The oldest macOS the app runs on is set once, in Package.swift.
+MINOS=$(sed -n 's/.*\.macOS(\.v\([0-9][0-9]*\)).*/\1/p' Package.swift | head -1)
+[ -n "$MINOS" ] || { echo "Stopped: no macOS version found in Package.swift." >&2; exit 1; }
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -46,7 +58,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$BUILD</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>$MINOS.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.sports</string>
   $UPDATES

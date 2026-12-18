@@ -43,10 +43,13 @@ final class PersonDetector {
     init(url: URL) throws {
         let cfg = MLModelConfiguration(); cfg.computeUnits = .all
         model = try MLModel(contentsOf: url, configuration: cfg)
-        input = model.modelDescription.inputDescriptionsByName.keys.first!
-        let outs = model.modelDescription.outputDescriptionsByName
-        boxes = outs.first { $0.value.multiArrayConstraint!.shape.last == 4 }!.key     // [1, 300, 4] cx, cy, w, h
-        logits = outs.first { $0.value.multiArrayConstraint!.shape.last != 4 }!.key    // [1, 300, 91] logits, person = column 1
+        // A model that is not the one this was written for is refused with a message, not a crash.
+        let outs = model.modelDescription.outputDescriptionsByName.filter { $0.value.multiArrayConstraint != nil }
+        guard let i = model.modelDescription.inputDescriptionsByName.keys.first,
+              let b = outs.first(where: { $0.value.multiArrayConstraint?.shape.last == 4 })?.key,       // [1, 300, 4] cx, cy, w, h
+              let l = outs.first(where: { $0.value.multiArrayConstraint?.shape.last != 4 })?.key        // [1, 300, 91] logits, person = column 1
+        else { throw PlayerScanner.ScanError.noModel }
+        input = i; boxes = b; logits = l
     }
 
     func detect(_ image: CGImage, threshold: Float = 0.3) throws -> [PersonBox] {
@@ -61,9 +64,10 @@ final class PersonDetector {
         let mean: [Float] = [0.485, 0.456, 0.406], std: [Float] = [0.229, 0.224, 0.225], n = side * side
         for i in 0..<n { for c in 0..<3 { p[c * n + i] = (Float(px[i * 4 + c]) / 255 - mean[c]) / std[c] } }
         let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: [input: x]))
-        let b = out.featureValue(for: boxes)!.multiArrayValue!, l = out.featureValue(for: logits)!.multiArrayValue!
+        guard let b = out.featureValue(for: boxes)?.multiArrayValue, let l = out.featureValue(for: logits)?.multiArrayValue,
+              b.shape.count == 3, l.shape.count == 3, l.shape[2].intValue > 1 else { throw PlayerScanner.ScanError.noModel }
         var res = [PersonBox]()
-        for q in 0..<300 {
+        for q in 0..<min(b.shape[1].intValue, l.shape[1].intValue) {
             let s = 1 / (1 + exp(-l[[0, q, 1] as [NSNumber]].floatValue))
             guard s >= threshold else { continue }
             let cx = b[[0, q, 0] as [NSNumber]].floatValue, cy = b[[0, q, 1] as [NSNumber]].floatValue
@@ -76,7 +80,11 @@ final class PersonDetector {
 
 /// One near-court touch and the players who may have made it, most likely first.
 struct PlayerTouch: Codable, Identifiable, Hashable {
-    var id: String { String(format: "%.2f", t) }
+    /// The name its pictures are saved under. Given once by the scan, so it stays the same when the
+    /// touch is moved, and two touches a few milliseconds apart never share one. nil in older saves.
+    var key: String?
+    var id: String { key ?? PlayerTouch.key(at: t) }
+    static func key(at t: Double) -> String { String(format: "%.2f", t) }
     var rally: UUID
     var t: Double
     var action: String
@@ -91,6 +99,16 @@ struct PlayerTouch: Codable, Identifiable, Hashable {
     var player: String?
     /// True when everyone near the ball is a person the user said never to pick.
     var hidden: Bool?
+    /// True when the touch is no longer in the rally list (deleted, moved to the far court, or its
+    /// rally is gone). It is left out of the grid and the reel, and comes back if the touch does.
+    var gone: Bool?
+
+    /// Boxes candidate `k`. The number and its votes were read on the first candidate only, so they
+    /// say nothing about anyone else.
+    mutating func choose(_ k: Int) {
+        chosen = k
+        number = k == 0 ? votes?.max { ($0.value, $1.key) < ($1.value, $0.key) }?.key : nil
+    }
 }
 
 enum PlayerScanner {
@@ -288,10 +306,11 @@ enum PlayerScanner {
     static func apply(ignored: [[Float]], to touches: inout [PlayerTouch]) -> Int {
         var changed = 0
         for i in touches.indices {
+            guard touches[i].candidates.indices.contains(touches[i].chosen) else { continue }
             let c = touches[i].candidates[touches[i].chosen]
             guard ignored.contains(where: { sameLook(c.look, $0) }) else { continue }
             if let k = touches[i].candidates.firstIndex(where: { cand in !ignored.contains { sameLook(cand.look, $0) } }) {
-                touches[i].chosen = k; touches[i].number = nil
+                touches[i].choose(k)
             } else { touches[i].hidden = true }
             touches[i].player = nil; changed += 1
         }
@@ -357,6 +376,7 @@ enum PlayerScanner {
         let kits = learnKits(samples)
 
         var out = [PlayerTouch]()
+        var keys = Set<String>()
         for (n, (rally, touch)) in todo.enumerated() {
             try Task.checkCancellation()
             progress(0.1 + 0.9 * Double(n) / Double(max(1, todo.count)))
@@ -384,6 +404,9 @@ enum PlayerScanner {
             guard !order.isEmpty else { continue }
             var item = PlayerTouch(rally: rally, t: touch.t, action: touch.action,
                                    candidates: order.map { i in var p = people[i]; p.reach = costs[i]; return p })
+            var key = PlayerTouch.key(at: touch.t), copy = 1
+            while keys.contains(key) { copy += 1; key = PlayerTouch.key(at: touch.t) + "-\(copy)" }
+            keys.insert(key); item.key = key
             // Jersey number of the first choice: at the touch she often has her arms up or is side-on,
             // so follow her for a second each way and read the number in every frame.
             var votes = [String: Float]()
@@ -403,10 +426,12 @@ enum PlayerScanner {
                 }
             }
             if !votes.isEmpty { item.votes = votes }
-            item.number = votes.max { $0.value < $1.value }?.key
+            item.choose(0)
             for (k, i) in order.enumerated() { try? thumb(mid, people[i])?.write(to: thumbs.appendingPathComponent("\(item.id)_\(k).jpg")) }
             out.append(item)
         }
+        // A cancel during the last touch counts too.
+        try Task.checkCancellation()
         progress(1)
         return out
     }
@@ -416,7 +441,8 @@ extension PlayerTouch {
     /// How strongly the number `n` was read here, and the strongest other number. A single digit read
     /// is weak evidence for a two-digit number that contains it (hair often hides one digit).
     func evidence(for n: String) -> (mine: Float, other: Float) {
-        guard let votes else { return (0, 0) }
+        // The votes were read on the first candidate: with someone else boxed they do not count.
+        guard chosen == 0, let votes else { return (0, 0) }
         var mine = votes[n] ?? 0, other: Float = 0
         for (s, w) in votes where s != n {
             if n.count == 2, s.count == 1, n.contains(s) { mine += 0.5 * w } else { other = max(other, w) }
@@ -432,15 +458,39 @@ extension PlayerTouch {
 extension Store {
     static func playersURL(_ v: URL) -> URL { dir().appendingPathComponent(key(v) + ".players.json") }
     static func thumbsURL(_ v: URL) -> URL { dir().appendingPathComponent(key(v) + ".players", isDirectory: true) }
+    /// Clears what a scan that never finished (the app was quit or crashed) left behind. If it
+    /// stopped right while the pictures were being swapped, the earlier pictures are put back.
+    static func tidyThumbs(_ v: URL) {
+        let fm = FileManager.default, thumbs = thumbsURL(v), name = thumbs.lastPathComponent
+        let left = ((try? fm.contentsOfDirectory(at: dir(), includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { u in
+                // Exactly this video's: its folder name, ".new-" or ".old-", and the eight characters of a scan.
+                let n = u.lastPathComponent
+                return n.count == name.count + 13 && (n.hasPrefix(name + ".new-") || n.hasPrefix(name + ".old-"))
+            }
+        if !fm.fileExists(atPath: thumbs.path) {
+            let date = { (u: URL) in (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast }
+            if let back = left.filter({ $0.lastPathComponent.hasPrefix(name + ".old-") }).max(by: { date($0) < date($1) }) {
+                try? fm.moveItem(at: back, to: thumbs)
+            }
+        }
+        // Clearing hundreds of pictures is not work for the main thread. They are moved out of the
+        // way at once, so a scan that starts now can never meet them.
+        let bin = fm.temporaryDirectory.appendingPathComponent("rallycut-old-\(UUID().uuidString)")
+        let rest = left.filter { fm.fileExists(atPath: $0.path) }
+        guard !rest.isEmpty, (try? fm.createDirectory(at: bin, withIntermediateDirectories: true)) != nil else { return }
+        for u in rest { if (try? fm.moveItem(at: u, to: bin.appendingPathComponent(u.lastPathComponent))) == nil { try? fm.removeItem(at: u) } }
+        DispatchQueue.global(qos: .utility).async { try? FileManager.default.removeItem(at: bin) }
+    }
     static func ignoredURL(_ v: URL) -> URL { dir().appendingPathComponent(key(v) + ".ignored.json") }
     static func loadIgnored(_ v: URL) -> [[Float]] {
         (try? Data(contentsOf: ignoredURL(v))).flatMap { try? JSONDecoder().decode([[Float]].self, from: $0) } ?? []
     }
-    static func saveIgnored(_ l: [[Float]], for v: URL) { try? JSONEncoder().encode(l).write(to: ignoredURL(v), options: .atomic) }
+    static func saveIgnored(_ l: [[Float]], for v: URL) { write(try? JSONEncoder().encode(l), to: ignoredURL(v)) }
     static func loadPlayers(_ v: URL) -> [PlayerTouch] {
         (try? Data(contentsOf: playersURL(v))).flatMap { try? JSONDecoder().decode([PlayerTouch].self, from: $0) } ?? []
     }
-    static func save(_ p: [PlayerTouch], for v: URL) { try? JSONEncoder().encode(p).write(to: playersURL(v), options: .atomic) }
+    static func save(_ p: [PlayerTouch], for v: URL) { write(try? JSONEncoder().encode(p), to: playersURL(v)) }
 }
 
 // MARK: Window
@@ -528,7 +578,7 @@ struct PlayersView: View {
     private var who: String { name.count > 14 ? name.prefix(13) + "..." : name }
     /// "Could be 13" needs a jersey number; without a name there is nothing to narrow down to.
     private var mode: ReelShow { name.isEmpty || (show == .likely && !numeric) ? .all : show }
-    private var pool: [PlayerTouch] { state.players.filter { $0.hidden != true && action.matches($0.action) } }
+    private var pool: [PlayerTouch] { state.reelPlayers.filter { $0.hidden != true && action.matches($0.action) } }
     /// With a jersey number typed, "Could be" leaves out the touches read clearly as another number,
     /// and every view is in order of how likely a touch is this player (her number read, then
     /// nothing read, then a weak read of another number).
@@ -542,11 +592,11 @@ struct PlayersView: View {
         }
         return list.sorted { (rank($0), $1.t) > (rank($1), $0.t) }
     }
-    private var mine: [PlayerTouch] { state.players.filter { !name.isEmpty && $0.player == name && action.matches($0.action) } }
+    private var mine: [PlayerTouch] { state.reelPlayers.filter { !name.isEmpty && $0.player == name && action.matches($0.action) } }
     /// Touches not yet given to this player whose jersey number was read clearly as the typed number.
     private var readAsName: [PlayerTouch] {
         guard numeric else { return [] }
-        return state.players.filter { $0.hidden != true && $0.player == nil && action.matches($0.action) && $0.strongly(name) }
+        return state.reelPlayers.filter { $0.hidden != true && $0.player == nil && action.matches($0.action) && $0.strongly(name) }
     }
     /// Near-court touches a scan looks at.
     private var scanCount: Int {
@@ -556,11 +606,11 @@ struct PlayersView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if state.videoURL != nil, !state.players.isEmpty { header; Divider() }
+            if state.videoURL != nil, !state.reelPlayers.isEmpty { header; Divider() }
             CameraNotice()
             if state.videoURL == nil {
                 Text("Open a video in the main window first.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if state.players.isEmpty {
+            } else if state.reelPlayers.isEmpty {
                 intro
             } else {
                 let shown = list(mode)
@@ -615,8 +665,8 @@ struct PlayersView: View {
                 Button("Cancel") { state.cancelJob() }
             } else {
                 Button("Find Players") { state.findPlayers() }.controlSize(.large).buttonStyle(.borderedProminent)
-                    .disabled(state.busy != nil || state.rallies.isEmpty)
-                if let why = state.rallies.isEmpty && state.busy == nil ? "Find the rallies in the main window first." : waiting {
+                    .disabled(state.busy != nil || state.rallies.isEmpty || state.opening)
+                if let why = state.opening ? "The video is still being opened." : state.rallies.isEmpty && state.busy == nil ? "Find the rallies in the main window first." : waiting {
                     Text(why).font(.callout).foregroundStyle(.secondary)
                 } else {
                     Text("Takes roughly \(minutes) \(minutes == 1 ? "minute" : "minutes") for this video. Progress and the time left are shown here, and you can cancel.")
@@ -680,7 +730,7 @@ struct PlayersView: View {
                     }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
                 Spacer(minLength: 8)
-                Button("Scan Again") { state.findPlayers() }.disabled(state.busy != nil)
+                Button("Scan Again") { state.findPlayers() }.disabled(state.busy != nil || state.opening)
                     .help("Look for the players again, for example after fixing touches in the main window. Your tags are kept where the touch is still there. Takes a few minutes.")
             }
             HStack(spacing: 6) {
@@ -756,6 +806,7 @@ struct PlayersView: View {
 
 struct PlayerTile: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.openWindow) private var openWindow
     let touch: PlayerTouch
     let name: String
     var numeric = false
@@ -797,7 +848,7 @@ struct PlayerTile: View {
             .help(name.isEmpty ? "Type a name or number first, then click to tag this picture" : mine ? "Click to remove the tag \"\(name)\"" : "Click to tag this picture as \(name)")
             .accessibilityLabel("\(AppState.touchLabel(touch.action)) at \(clock(touch.t))" + (touch.player.map { ", tagged \($0)" } ?? ""))
             HStack(spacing: 4) {
-                Button { state.showMoment(touch.t) } label: {
+                Button { openWindow(id: "main"); state.showMoment(touch.t) } label: {
                     HStack(spacing: 3) { Image(systemName: "play.circle.fill"); Text(clock(touch.t)).monospacedDigit() }.contentShape(Rectangle())
                 }.buttonStyle(.plain).help("Show this moment in the main window")
                 if showAction { Text(AppState.touchLabel(touch.action)).foregroundStyle(.secondary).lineLimit(1) }
@@ -820,7 +871,8 @@ struct PlayerTile: View {
     }
 
     @ViewBuilder private var actions: some View {
-        Button("Show in Video") { state.showMoment(touch.t) }
+        // The main window may have been closed: open it again before showing the moment in it.
+        Button("Show in Video") { openWindow(id: "main"); state.showMoment(touch.t) }
         if touch.candidates.count > 1 { Button("Wrong Person Boxed: Show the Next Closest") { state.nextCandidate(touch.id) } }
         if let p = touch.player { Button("Remove the Tag \"\(p)\"") { state.assign([touch.id], to: nil) } }
         Divider()

@@ -67,23 +67,30 @@ extension Rally {
 /// How much a rally is worth showing, from its touches alone: long exchanges, digs, blocks and a
 /// clean finish count. Warm-up hitting (no whistle) and rallies with no play in them score zero.
 enum Highlights {
-    static func score(_ r: Rally) -> Double {
-        guard r.whistled, let all = r.touches else { return 0 }
+    /// `needWhistle: false` is for a video in which no whistle was heard at all (practice, beach, no
+    /// sound): there a rally without one is not warm-up, it is all there is.
+    static func score(_ r: Rally, needWhistle: Bool = true) -> Double {
+        guard r.whistled || !needWhistle, let all = r.touches else { return 0 }
         let T = all.filter { $0.action != "floor" }
-        guard let last = T.last, T.count > 1 else { return 0 }
         let floor = all.last?.action == "floor" ? all.last : nil
+        // A serve that lands untouched on the other court is an ace, the one rally worth showing
+        // that has a single touch.
+        let ace = T.count == 1 && T[0].action == "serve" && T[0].near != nil && floor?.near != nil && floor?.near != T[0].near
+        guard let last = T.last, T.count > 1 || ace else { return 0 }
         var crossings = 0
-        for k in 1..<T.count where T[k].near != T[k - 1].near && T[k].action != "block" { crossings += 1 }
+        // A court that is not known is not "the other court".
+        func other(_ a: Bool?, _ b: Bool?) -> Bool { a != nil && b != nil && a != b }
+        for k in 1..<T.count where other(T[k].near, T[k - 1].near) && T[k].action != "block" { crossings += 1 }
         var s = Double(max(0, crossings - 1)) * 1.5          // every time the ball comes back over
         s += Double(T.count) * 0.25 + min(r.duration, 30) * 0.05
         s += Double(T.filter { $0.action == "dig" }.count) * 0.5
         s += Double(T.filter { $0.action == "block" }.count) * 0.75
         switch last.action {
-        case "attack": s += (floor != nil && floor?.near != last.near) ? 2 : 1     // a kill
+        case "attack": s += other(floor?.near, last.near) ? 2 : 1     // a kill
         case "block": s += 2.5                                                      // a stuff block
         case "serve", "pass", "dig":
             // An ace: the serve lands on the other court, or the reception goes nowhere.
-            if T.count <= 2, let f = floor, f.near != T[0].near { s += 2.5 }
+            if T.count <= 2, other(floor?.near, T[0].near) { s += 2.5 }
         default: break
         }
         return s
@@ -92,13 +99,18 @@ enum Highlights {
     /// The best rallies that fit in about `seconds` of video, in match order.
     static func pick(_ rallies: [Rally], seconds: Double) -> [Rally.ID] {
         var total = 0.0, out = [Rally.ID]()
-        for r in rallies.filter(\.keep).sorted(by: { (score($0), $1.start) > (score($1), $0.start) }) {
-            guard score(r) > 0, total < seconds else { break }
+        let need = needsWhistle(rallies)
+        let scored = rallies.filter(\.keep).map { (rally: $0, score: score($0, needWhistle: need)) }
+        for (r, s) in scored.sorted(by: { ($0.score, $1.rally.start) > ($1.score, $0.rally.start) }) {
+            guard s > 0, total < seconds else { break }
             if total + r.duration > seconds + 10 { continue }      // too long for what is left: try a shorter one
             out.append(r.id); total += r.duration
         }
         return out
     }
+
+    /// Whether a rally must have a whistle to count: yes, as soon as the video has any.
+    static func needsWhistle(_ rallies: [Rally]) -> Bool { rallies.contains(where: \.whistled) }
 }
 
 /// Which touches to pick out as moments.
@@ -159,14 +171,24 @@ struct Moment: Identifiable {
     let end: Double
 }
 
+extension Rally {
+    /// How far before the start and after the end of a rally a touch may be placed: the serve toss
+    /// and the ball coming down often lie just outside it.
+    static let lead = 0.5, tail = 1.0
+}
+
 enum Moments {
-    /// Matching touches in the given rallies, in match order. Each clip stays inside its rally.
+    /// Matching touches in the given rallies, in match order. Each clip stays inside its rally,
+    /// except to take in a touch that lies just outside it (the ball landing after the end).
     static func find(in rallies: [Rally], action: ActionFilter, court: CourtFilter, firstNear: [Rally.ID: Bool] = [:]) -> [Moment] {
         let pad = action.padding
         var out = [Moment]()
         for r in rallies.sorted(by: { $0.start < $1.start }) {
             for touch in r.touches ?? [] where action.matches(touch.action) && court.matches(touch.near, firstNear: firstNear[r.id] ?? true) {
-                out.append(Moment(rally: r.id, t: touch.t, start: max(r.start, touch.t - pad.before), end: min(r.end, touch.t + pad.after)))
+                // Further out than a touch may be placed (left there by a trim): not part of this rally any more.
+                guard touch.t >= r.start - Rally.lead, touch.t <= r.end + Rally.tail else { continue }
+                let lo = touch.t < r.start ? touch.t - 0.3 : r.start, hi = touch.t > r.end ? touch.t + 0.3 : r.end
+                out.append(Moment(rally: r.id, t: touch.t, start: max(0, max(lo, touch.t - pad.before)), end: min(hi, touch.t + pad.after)))
             }
         }
         return out
@@ -262,9 +284,75 @@ enum Store {
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
+    /// Told when something could not be written, with the reason. Set by the app.
+    static var failed: (@Sendable (String) -> Void)?
+
+    /// Writes a saved file whole or not at all. Returns false, and says so, when it could not.
+    @discardableResult static func write(_ data: Data?, to url: URL) -> Bool {
+        do {
+            guard let data else { throw CocoaError(.coderInvalidValue) }
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            failed?(error.localizedDescription)
+            return false
+        }
+    }
+
+    private static let keyLock = NSLock()
+    private static var keys = [String: String]()
+    /// The name each video was last given, by path: used while the file cannot be read.
+    private static var known = [String: String]()
+    private static var unread = Set<String>()
+
+    /// The name a video's saved files go under: its file name and size. Two different videos can
+    /// share both (cameras reuse names), so the first one to use a name also leaves a fingerprint of
+    /// its contents, and a different video with the same name and size gets a name of its own.
     static func key(_ url: URL) -> String {
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        return "\(url.deletingPathExtension().lastPathComponent)-\(size ?? 0)"
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? Int) ?? 0
+        let base = "\(url.deletingPathExtension().lastPathComponent)-\(size)"
+        let stamp = "\(url.path)|\(size)|\((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        keyLock.lock(); defer { keyLock.unlock() }
+        if let k = keys[stamp] { return k }
+        var key = base
+        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("RallyCut")
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        let mark = d.appendingPathComponent(base + ".source"), marked = FileManager.default.fileExists(atPath: mark.path)
+        // A video that cannot be read right now (a disk that went away, a file still downloading)
+        // keeps the name it had. One that was never read gets a name of its own if another video
+        // may own the plain one: guessing could land on that video's saved files.
+        // Whatever name it gets then, it keeps for as long as the app runs, so that what was read
+        // under one name is never saved under another.
+        if let k = known[url.path], unread.contains(url.path) { return k }
+        guard attrs != nil, let fp = fingerprint(url) else {
+            if let k = known[url.path] { return k }
+            let k = marked ? base + "-unreadable" : base
+            known[url.path] = k; unread.insert(url.path)
+            return k
+        }
+        if marked {
+            // A mark that cannot be read is not this video's either.
+            if (try? String(contentsOf: mark, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) != fp { key = base + "-" + fp.prefix(8) }
+        } else { try? fp.write(to: mark, atomically: true, encoding: .utf8) }
+        keys[stamp] = key; known[url.path] = key
+        return key
+    }
+
+    /// A short mark of what is in the file: its first and last 64 KB. Enough to tell two videos apart.
+    private static func fingerprint(_ url: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        var data = (try? h.read(upToCount: 65536)) ?? Data()
+        if let end = try? h.seekToEnd(), end > 65536 {
+            try? h.seek(toOffset: end - 65536)
+            data.append((try? h.read(upToCount: 65536)) ?? Data())
+        }
+        guard !data.isEmpty else { return nil }
+        // FNV-1a, 64 bit: no need for more than "the same or not".
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in data { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+        return String(hash, radix: 16)
     }
     static func signalsURL(_ v: URL) -> URL { dir().appendingPathComponent(key(v) + ".signals.plist") }
     static func ralliesURL(_ v: URL) -> URL { dir().appendingPathComponent(key(v) + ".rallies.json") }
@@ -272,29 +360,36 @@ enum Store {
     static func loadMatch(_ v: URL) -> MatchInfo {
         (try? Data(contentsOf: matchURL(v))).flatMap { try? JSONDecoder().decode(MatchInfo.self, from: $0) } ?? MatchInfo()
     }
-    static func save(_ m: MatchInfo, for v: URL) { try? JSONEncoder().encode(m).write(to: matchURL(v), options: .atomic) }
+    static func save(_ m: MatchInfo, for v: URL) { write(try? JSONEncoder().encode(m), to: matchURL(v)) }
 
     static func loadSignals(_ v: URL) -> Signals? {
         guard let d = try? Data(contentsOf: signalsURL(v)) else { return nil }
         return try? PropertyListDecoder().decode(Signals.self, from: d)
     }
-    static func save(_ s: Signals, for v: URL) {
+    @discardableResult static func save(_ s: Signals, for v: URL) -> Bool {
         let enc = PropertyListEncoder(); enc.outputFormat = .binary
-        try? enc.encode(s).write(to: signalsURL(v), options: .atomic)
+        return write(try? enc.encode(s), to: signalsURL(v))
     }
+    /// The user stopped the new analysis the app wanted to make of this video by itself.
+    static func redoDeclined(_ v: URL) -> Bool { FileManager.default.fileExists(atPath: dir().appendingPathComponent(key(v) + ".keep-analysis").path) }
+    static func declineRedo(_ v: URL) { write(Data(), to: dir().appendingPathComponent(key(v) + ".keep-analysis")) }
+    /// The saved touches no longer go with the saved analysis: they are worked out again on the next open.
+    static func touchesStale(_ v: URL) { try? FileManager.default.removeItem(at: versionURL(v)) }
     static func loadRallies(_ v: URL) -> [Rally]? {
         guard let d = try? Data(contentsOf: ralliesURL(v)) else { return nil }
         return try? JSONDecoder().decode([Rally].self, from: d)
     }
-    static func save(_ r: [Rally], for v: URL) {
+    @discardableResult static func save(_ r: [Rally], for v: URL) -> Bool {
         let enc = JSONEncoder(); enc.outputFormatting = .prettyPrinted
-        try? enc.encode(r).write(to: ralliesURL(v), options: .atomic)
-        try? "\(touchVersion)".write(to: versionURL(v), atomically: true, encoding: .utf8)
+        // The mark that says "these touches are current" is only true once the rallies are on disk.
+        guard write(try? enc.encode(r), to: ralliesURL(v)) else { return false }
+        write("\(touchVersion)".data(using: .utf8), to: versionURL(v))
+        return true
     }
 
     /// Bump when touch detection or naming changes: saved rally lists then get fresh touches on
     /// open, keeping the user's trims, stars and set marks.
-    static let touchVersion = 8
+    static let touchVersion = 9
     static func versionURL(_ v: URL) -> URL { dir().appendingPathComponent(key(v) + ".touches-version") }
     static func touchesAreCurrent(_ v: URL) -> Bool {
         (try? String(contentsOf: versionURL(v), encoding: .utf8)).flatMap { Int($0) } == touchVersion

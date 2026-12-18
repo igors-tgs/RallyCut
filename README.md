@@ -33,7 +33,7 @@ With Xcode installed:
     ./build.sh       # makes RallyCut.app
     ./make_dmg.sh    # makes the installer in dist/
 
-A fork should set its own `REPO` and `UPDATE_KEY` in `packaging/release.conf`, or leave `REPO` empty to turn updates off.
+A fork should set its own `REPO` and `UPDATE_KEY` in `packaging/release.conf`, or leave `REPO` empty to turn updates off. The key pair is made with Sparkle's `generate_keys --account rallycut` (after a build, the tool is under `.build/artifacts`); the account name must be the `UPDATE_ACCOUNT` in that file. `UPDATE_KEY` is the public key it prints.
 
 ## License
 

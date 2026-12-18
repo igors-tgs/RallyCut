@@ -7,7 +7,8 @@ import SwiftUI
 final class ReviewModel: ObservableObject {
     static weak var current: ReviewModel?
     static let windowTitle = "Review Touches"
-    static let frame = 1001.0 / 30000.0
+    /// Seconds per frame of the video in the window. Read from the video; 30 a second until it is known.
+    private(set) var frame = 1001.0 / 30000.0
 
     let player = AVPlayer()
     @Published var rallyID: Rally.ID?
@@ -26,7 +27,8 @@ final class ReviewModel: ObservableObject {
     private var loaded: URL?
     private var observer: Any?
     private var monitor: Any?
-    private var undoList: [(id: Rally.ID, touches: [Touch]?, edited: Bool?, checked: Bool?)] = []
+    /// What a rally's touches were before a change, and what the change made of them (`now`).
+    private var undoList: [(id: Rally.ID, touches: [Touch]?, edited: Bool?, checked: Bool?, now: [Touch], nowEdited: Bool?, nowChecked: Bool?)] = []
     private var remembered: Double?     // time of the touch last under the playhead, for "move to playhead"
 
     func attach(_ state: AppState) {
@@ -46,11 +48,39 @@ final class ReviewModel: ObservableObject {
         }
         if loaded != state.videoURL, let url = state.videoURL {
             loaded = url
+            player.pause(); playing = false
             player.replaceCurrentItem(with: AVPlayerItem(url: url))
             undoList = []; canUndo = false; rallyID = nil
+            frame = 1001.0 / 30000.0
+            Task { [weak self] in
+                guard let track = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video).first,
+                      let fps = try? await track.load(.nominalFrameRate), fps > 1, fps < 1000 else { return }
+                if self?.loaded == url { self?.frame = 1 / Double(fps) }
+            }
         }
         state.player.pause()
-        go(to: state.reviewRequest ?? rallyID ?? state.selection ?? list.first?.id)
+        // The request is used up here, so asking for the same rally again later is a new request.
+        let asked = state.reviewRequest
+        if asked != nil { state.reviewRequest = nil }
+        pick(asked)
+    }
+
+    /// Shows the asked-for rally if it is still in the list, otherwise the one that was showing, the
+    /// one selected in the main window, or the first: never an empty window while there are rallies.
+    func pick(_ asked: Rally.ID? = nil) {
+        guard let state else { return }
+        let known = { (id: Rally.ID?) -> Rally.ID? in id.flatMap { id in state.rallies.contains { $0.id == id } ? id : nil } }
+        let kept = { (id: Rally.ID?) -> Rally.ID? in known(id).flatMap { id in state.rallies.first { $0.id == id }?.keep == true ? id : nil } }
+        // Steps to undo in rallies that are gone, and an order made for another list, are dropped.
+        undoList.removeAll { known($0.id) == nil }; canUndo = !undoList.isEmpty
+        if doubtfulFirst { order = doubtOrder() }
+        // The review goes through kept rallies only: one that was just left out is moved on from.
+        var id = kept(asked) ?? kept(rallyID) ?? kept(state.selection) ?? list.first?.id
+        // Every rally is reviewed and those are hidden: show them again, not an empty window.
+        if id == nil, onlyUnchecked, state.rallies.contains(where: \.keep) { onlyUnchecked = false; id = list.first?.id }
+        if let id {
+            if id != rallyID || asked != nil { go(to: id) }
+        } else { player.pause(); playing = false; remembered = nil; rallyID = nil }
     }
 
     func detach() {
@@ -63,7 +93,7 @@ final class ReviewModel: ObservableObject {
         guard t.isFinite else { return }
         time = t
         playing = player.rate != 0
-        if playing, let r = rally, t > r.end + 1.0 { player.pause(); playing = false }
+        if playing, let r = rally, t > r.end + Self.tail { player.pause(); playing = false }
         if let i = currentIndex, let touch = rally?.touches?[i] { remembered = touch.t }
     }
 
@@ -99,7 +129,9 @@ final class ReviewModel: ObservableObject {
     func stepRally(_ d: Int) {
         let l = list
         guard !l.isEmpty else { return }
-        let i = l.firstIndex { $0.id == rallyID } ?? 0
+        // From a rally that is not in the list (left out meanwhile), "next" is the first one and
+        // "previous" the last, not one past them.
+        guard let i = l.firstIndex(where: { $0.id == rallyID }) else { go(to: (d > 0 ? l.first : l.last)?.id); return }
         go(to: l[min(max(i + d, 0), l.count - 1)].id)
     }
 
@@ -112,7 +144,8 @@ final class ReviewModel: ObservableObject {
     }
 
     func togglePlay() {
-        if player.rate != 0 { player.pause() } else { player.playImmediately(atRate: speed) }
+        // One soundtrack at a time: the main window's video stops when this one plays.
+        if player.rate != 0 { player.pause() } else { state?.player.pause(); player.playImmediately(atRate: speed) }
         playing = player.rate != 0
     }
 
@@ -125,13 +158,13 @@ final class ReviewModel: ObservableObject {
             time = item.currentTime().seconds
             DispatchQueue.main.async { [weak self] in if let t = self?.player.currentTime().seconds, t.isFinite { self?.time = t } }
         }
-        else { seek(time + Double(n) * ReviewModel.frame) }
+        else { seek(time + Double(n) * frame) }
     }
 
     func skip(_ seconds: Double) { player.pause(); playing = false; seek(time + seconds) }
 
     /// Plays the last moment again, at the chosen speed.
-    func replay() { seek(time - 1.5); player.playImmediately(atRate: speed); playing = true }
+    func replay() { state?.player.pause(); seek(time - 1.5); player.playImmediately(atRate: speed); playing = true }
 
     func jumpTouch(_ d: Int) {
         let t = touches
@@ -150,17 +183,43 @@ final class ReviewModel: ObservableObject {
         return i
     }
 
-    private func commit(_ new: [Touch], checked: Bool? = nil) {
-        guard let r = rally, let state else { return }
-        undoList.append((r.id, r.touches, r.touchesEdited, r.touchesChecked)); canUndo = true
-        state.setTouches(r.id, new.sorted { $0.t < $1.t }, edited: true, checked: checked ?? r.touchesChecked)
+    /// `edited` says the touches count as fixed by hand from now on. Left out, that is so exactly
+    /// when they changed: ticking or unticking "reviewed" alone does not make them hand-made.
+    /// Returns false when the change was refused.
+    @discardableResult private func commit(_ new: [Touch], checked: Bool? = nil, edited: Bool? = nil) -> Bool {
+        guard let r = rally, let state else { return false }
+        let sorted = new.sorted { $0.t < $1.t }
+        // Nothing would change (Return on a rally that is reviewed already, the name a touch has
+        // already): no step to undo, nothing to save.
+        if sorted == (r.touches ?? []), checked ?? r.touchesChecked == r.touchesChecked, edited ?? r.touchesEdited == r.touchesEdited { return true }
+        if state.opening { state.hint("The video is still being opened. Try again in a moment."); return false }
+        let hand = edited ?? (sorted != (r.touches ?? []))
+        let nowEdited: Bool? = hand || r.touchesEdited == true ? true : r.touchesEdited, nowChecked = checked ?? r.touchesChecked
+        guard state.setTouches(r.id, sorted, edited: nowEdited, checked: nowChecked) else { return false }
+        undoList.append((r.id, r.touches, r.touchesEdited, r.touchesChecked, sorted, nowEdited, nowChecked)); canUndo = true
+        return true
     }
+
+
+    /// A touch belongs to its rally: inside it, or in the short stretch before and after it that
+    /// this window shows and plays (the ball often lands just after the rally's end). Returns the
+    /// time kept inside that.
+    private func inside(_ t: Double) -> Double { rally.map { min(max(t, $0.start - Self.lead), $0.end + Self.tail) } ?? t }
+    static let lead = Rally.lead, tail = Rally.tail
 
     func undo() {
         guard let u = undoList.popLast(), let state else { return }
+        // Undo puts back the whole list of touches as it was. If the rally was changed somewhere
+        // else since (the main window), that would throw those changes away without a word.
+        guard let r = state.rallies.first(where: { $0.id == u.id }), (r.touches ?? []) == u.now, r.touchesEdited == u.nowEdited, r.touchesChecked == u.nowChecked else {
+            undoList.removeAll { $0.id == u.id }; canUndo = !undoList.isEmpty
+            state.hint("The touches of that rally were changed outside this window since, so the steps before that can no longer be undone.")
+            return
+        }
+        guard state.setTouches(u.id, u.touches, edited: u.edited, checked: u.checked) else { undoList.append(u); return }
         canUndo = !undoList.isEmpty
-        state.setTouches(u.id, u.touches, edited: u.edited, checked: u.checked)
-        if u.id != rallyID { go(to: u.id) }
+        // Back to the rally the step was made in, unless it was left out since.
+        if u.id != rallyID, r.keep { go(to: u.id) }
     }
 
     /// Names the touch under the playhead, or adds a new touch there when there is none.
@@ -168,6 +227,10 @@ final class ReviewModel: ObservableObject {
         var t = touches
         if let i = currentIndex { t[i].action = action }
         else {
+            if let r = rally, time < r.start - Self.lead || time > r.end + Self.tail {
+                state?.hint("The video is too far outside this rally here. To add a touch at this moment, make the rally longer in the main window first (Trim).")
+                return
+            }
             // A serve, an attack and a free ball cross the net; anything else is usually played again by the same side.
             let before = t.last { $0.t < time }
             let near = before.flatMap { b in b.near.map { ["serve", "attack", "free"].contains(b.action) ? !$0 : $0 } } ?? true
@@ -187,21 +250,28 @@ final class ReviewModel: ObservableObject {
     /// Pauses on the touch a warning is about.
     func show(_ w: TouchWarning) { player.pause(); playing = false; seek(w.t); remembered = w.t }
 
-    func setAction(_ i: Int, _ action: String) {
+    /// `was`: the touch the menu or row showed. The list may have changed under it since.
+    private func place(_ i: Int, _ was: Touch?) -> Int? {
+        let t = touches
+        guard let was else { return t.indices.contains(i) ? i : nil }
+        return t.indices.contains(i) && t[i] == was ? i : t.firstIndex(of: was)
+    }
+
+    func setAction(_ i: Int, _ action: String, was: Touch? = nil) {
         var t = touches
-        guard t.indices.contains(i), t[i].action != action else { return }
+        guard let i = place(i, was), t[i].action != action else { return }
         select(i); t[i].action = action; commit(t)
     }
 
-    func setCourt(_ i: Int, near: Bool) {
+    func setCourt(_ i: Int, near: Bool, was: Touch? = nil) {
         var t = touches
-        guard t.indices.contains(i), t[i].near != near else { return }
+        guard let i = place(i, was), t[i].near != near else { return }
         select(i); t[i].near = near; commit(t)
     }
 
-    func delete(_ i: Int) {
+    func delete(_ i: Int, was: Touch? = nil) {
         var t = touches
-        guard t.indices.contains(i) else { return }
+        guard let i = place(i, was) else { return }
         t.remove(at: i); commit(t)
     }
 
@@ -218,31 +288,34 @@ final class ReviewModel: ObservableObject {
     /// Moves the touch under the playhead by whole frames; the picture follows it.
     func nudge(_ frames: Int) {
         guard let i = currentIndex else { return }
-        var t = touches; t[i].t += Double(frames) * ReviewModel.frame
+        var t = touches; t[i].t = inside(t[i].t + Double(frames) * frame)
         let to = t[i].t
-        commit(t); player.pause(); seek(to); remembered = to
+        guard commit(t) else { return }
+        player.pause(); seek(to); remembered = to
     }
 
     /// Moves the touch that was last under the playhead to where the playhead is now.
     func moveRemembered() {
         var t = touches
-        guard let from = remembered, let i = t.indices.min(by: { abs(t[$0].t - from) < abs(t[$1].t - from) }), abs(t[i].t - from) < 0.01 else { return }
-        t[i].t = time; remembered = time; commit(t)
+        guard let from = remembered, let i = t.indices.min(by: { abs(t[$0].t - from) < abs(t[$1].t - from) }), abs(t[i].t - from) < 0.1 else { return }      // a touch worked out again can sit a frame or two away
+        let to = inside(time)
+        t[i].t = to; remembered = to; commit(t)
     }
 
     func moveTouch(_ i: Int, to time: Double) {
         var t = touches
         guard t.indices.contains(i) else { return }
-        t[i].t = time; remembered = time; commit(t)
+        let to = inside(time)
+        t[i].t = to; remembered = to; commit(t)
     }
 
     /// Removes every touch of this rally, to label it by hand from nothing. The app will not refill it.
-    func clear() { commit([], checked: false) }
+    func clear() { commit([], checked: false, edited: true) }
 
     func setChecked(_ on: Bool) { commit(touches, checked: on) }
 
     func checkAndNext() {
-        commit(touches, checked: true)
+        guard commit(touches, checked: true) else { return }
         let l = list
         if let i = l.firstIndex(where: { $0.id == rallyID }), let next = l[(i + 1)...].first(where: { $0.touchesChecked != true }) ?? l[(i + 1)...].first {
             go(to: next.id)
@@ -318,8 +391,11 @@ struct ReviewView: View {
         }
         .onAppear { m.attach(state) }
         .onDisappear { m.detach() }
-        .onChange(of: state.reviewRequest) { _, id in if let id { state.player.pause(); m.go(to: id) } }
+        .onChange(of: state.reviewRequest) { _, id in if id != nil { m.attach(state) } }
         .onChange(of: state.videoURL) { _, _ in m.attach(state) }
+        // The rallies can arrive, or be found again, while this window is open.
+        .onChange(of: state.rallies.map(\.id)) { _, _ in m.pick() }
+        .onChange(of: state.rallies.filter(\.keep).count) { _, _ in m.pick() }
     }
 
     /// The number the main window's list shows for this rally, whatever order the review goes in.
@@ -574,16 +650,16 @@ struct TouchRow: View, Equatable {
             Text(String(format: "%5.2f", touch.t - start)).monospacedDigit().foregroundStyle(on ? .primary : .secondary).frame(width: 40, alignment: .trailing)
             Menu {
                 ForEach(ReviewModel.keys, id: \.key) { k in
-                    Button("\(AppState.touchLabel(k.action))   (\(k.key.uppercased()))" + (k.action == touch.action ? "   - now" : "")) { m.setAction(index, k.action) }
+                    Button("\(AppState.touchLabel(k.action))   (\(k.key.uppercased()))" + (k.action == touch.action ? "   - now" : "")) { m.setAction(index, k.action, was: touch) }
                 }
             } label: { Text(AppState.touchLabel(touch.action)).fontWeight(on ? .bold : .regular) }
                 .menuStyle(.borderlessButton).fixedSize().help("Change the type of this touch")
             if warned { WarningMark().font(.caption).help("Listed under \"Check\" above") }
             Spacer(minLength: 2)
-            Picker("", selection: Binding(get: { touch.near }, set: { if let n = $0 { m.setCourt(index, near: n) } })) {
+            Picker("", selection: Binding(get: { touch.near }, set: { if let n = $0 { m.setCourt(index, near: n, was: touch) } })) {
                 Text("near").tag(Bool?.some(true)); Text("far").tag(Bool?.some(false))
             }.pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize().help("Which court played this touch  (Tab switches)")
-            Button { m.delete(index) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+            Button { m.delete(index, was: touch) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
                 .help("Remove this touch  (Delete)").accessibilityLabel("Delete touch")
         }
         .padding(.horizontal, 8).padding(.vertical, 3)
@@ -615,6 +691,11 @@ struct ReviewTimeline: View {
     @State private var dragging: Int?        // index of the touch being dragged
     @State private var dragTime = 0.0
     @State private var active = false
+    @GestureState private var pressed = false
+    /// The stretch of time the strip showed when a drag began. Zoomed in, the strip follows the
+    /// playhead, and a drag moves the playhead: without holding the strip still, each move of the
+    /// mouse would be measured against a strip that had already slid along.
+    @State private var held: (lo: Double, hi: Double)?
 
     var body: some View {
         GeometryReader { geo in
@@ -657,24 +738,33 @@ struct ReviewTimeline: View {
             .gesture(DragGesture(minimumDistance: 0).onChanged { g in
                 if !active {
                     active = true
+                    held = span
                     m.player.pause()
                     let near = m.touches.indices.min { abs(px(m.touches[$0].t) - g.startLocation.x) < abs(px(m.touches[$1].t) - g.startLocation.x) }
                     if let i = near, abs(px(m.touches[i].t) - g.startLocation.x) < 7 { dragging = i; dragTime = m.touches[i].t }
                 }
                 if dragging != nil, abs(g.translation.width) > 2 { dragTime = at(g.location.x); m.seek(dragTime) }
                 else if dragging == nil { m.seek(at(g.location.x)) }
-                else if let i = dragging { m.seek(m.touches[i].t) }
-            }.onEnded { g in
+                else if let i = dragging, m.touches.indices.contains(i) { m.seek(m.touches[i].t) }
+            }.updating($pressed) { _, on, _ in on = true }.onEnded { g in
                 if let i = dragging, abs(g.translation.width) > 2 { m.moveTouch(i, to: dragTime) }
-                dragging = nil; active = false
+                dragging = nil; active = false; held = nil
             })
+            // A drag that was broken off (the app was left with the button down) never ends: let go here.
+            .onChange(of: pressed) { _, on in if !on { dragging = nil; active = false; held = nil } }
+            // The touches changed under a drag (undo, another rally): the index no longer means that touch.
+            .onChange(of: m.touches) { _, _ in dragging = nil }
+            .onChange(of: m.rallyID) { _, _ in dragging = nil; held = nil }
+            // A drag that never got its end (the window went away under it) must not carry over.
+            .onDisappear { dragging = nil; active = false; held = nil }
         }
     }
 
     private var range: (lo: Double, hi: Double) {
+        if let held { return held }
         guard let r = m.rally else { return (0, 1) }
         if m.zoomed { return (m.time - 3, m.time + 3) }
-        return (r.start - 0.5, r.end + 1.0)
+        return (r.start - ReviewModel.lead, r.end + ReviewModel.tail)
     }
 }
 
@@ -684,7 +774,8 @@ struct ReviewButton: View {
     @Environment(\.openWindow) private var openWindow
     var title = "Review Touches..."
     var body: some View {
-        Button(title) { state.player.pause(); state.reviewRequest = state.selection ?? state.kept.first?.id; openWindow(id: "review") }
+        // The review goes through kept rallies only: a left-out one that is selected is not offered.
+        Button(title) { state.player.pause(); state.reviewRequest = (state.selected?.keep == true ? state.selection : nil) ?? state.kept.first?.id; openWindow(id: "review") }
             .disabled(state.kept.isEmpty)
     }
 }

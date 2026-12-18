@@ -25,10 +25,14 @@ enum Segmenter {
         var dead = 8.0               // the ball cannot be back in play sooner than this after a rally
     }
 
-    static func segment(_ s: Signals, _ p: Params = Params()) -> [Rally] {
+    /// `touches: false` leaves the touches out, for callers that only want where the rallies are.
+    static func segment(_ s: Signals, _ p: Params = Params(), touches: Bool = true) -> [Rally] {
+        // "Moved a plausible distance" is per frame: read every video at the rate these numbers are for.
+        let s = Contacts.useRate ? s.atStandardRate() : s
         let n = s.times.count
-        guard n > 30 else { return [] }
-        let aspect: Float = 9.0 / 16.0
+        // Timestamps that do not advance (a damaged file) would make the frame rate below meaningless.
+        guard n > 30, s.times[n - 1] > s.times[0] else { return [] }
+        let aspect = Float(s.heightOverWidth)
         var flight = [Bool](repeating: false, count: n)
         for k in 1...3 {
             for i in k..<n where s.conf[i] > p.conf && s.conf[i - k] > p.conf {
@@ -123,7 +127,7 @@ enum Segmenter {
             out.append(Rally(start: max(0, start), end: min(s.duration, end), keep: whistled || !hasWhistles, whistled: whistled))
             last = (m, pre, post)
         }
-        addTouches(to: &out, from: s)
+        if touches { addTouches(to: &out, from: s) }
         return out
     }
 
@@ -133,5 +137,15 @@ enum Segmenter {
     static func addTouches(to rallies: inout [Rally], from s: Signals) {
         let all = Contacts.allTouches(s, spans: rallies.map { ($0.start, $0.end, $0.keep) })
         for i in rallies.indices where !rallies[i].touchesLocked { rallies[i].touches = all[i] }
+    }
+
+    /// The same for one rally. Its touches depend on the rallies around it (ball size is calibrated
+    /// against neighbors in time), so those are read too, but only this one is changed.
+    static func addTouches(to rallies: inout [Rally], from s: Signals, only i: Int) {
+        guard rallies.indices.contains(i), !rallies[i].touchesLocked else { return }
+        let reach = 3 * Contacts.neighbors
+        let lo = max(0, i - reach), hi = min(rallies.count - 1, i + reach)
+        let all = Contacts.allTouches(s, spans: rallies[lo...hi].map { ($0.start, $0.end, $0.keep) })
+        rallies[i].touches = all[i - lo]
     }
 }
